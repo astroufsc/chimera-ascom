@@ -1,0 +1,303 @@
+# SPDX-FileCopyrightText: 2015-present William Schoenell <wschoenell@gmail.com>
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+import datetime as dt
+import time
+
+import numpy as np
+from alpaca.camera import Camera, CameraStates
+from alpaca.exceptions import NotImplementedException
+from chimera.core.exceptions import ChimeraException
+from chimera.core.lock import lock
+from chimera.instruments.camera import CameraBase
+from chimera.interfaces.camera import (
+    CameraFeature,
+    CameraStatus,
+    ReadoutMode,
+    Shutter,
+)
+
+
+class AlpacaCamera(CameraBase):
+    """
+    Chimera instrument for cameras exposed through the ASCOM Alpaca
+    HTTP/REST protocol (https://www.ascom-alpaca.org).
+    """
+
+    __config__ = {
+        "host": "localhost",  # Alpaca server hostname or IP address
+        "port": 11111,  # Alpaca server port
+        "device_number": 0,  # Alpaca device number on the server
+        "protocol": "http",  # http or https
+        "max_binning": 4,  # build square binning modes up to this factor
+        "poll_interval": 0.1,  # s, device status polling interval
+    }
+
+    def __init__(self):
+        CameraBase.__init__(self)
+
+        self._alpaca = None
+        self._last_frame_start = None
+
+        self._adcs = {"unknown": 0}
+        self._binnings = {}
+        self._binning_factors = {}
+        self._readout_modes = {}
+        self._supports = {}
+
+    def __start__(self):
+        self.open()
+
+        try:
+            self._exposure_min = self._alpaca.ExposureMin
+        except NotImplementedException:
+            self._exposure_min = 0.0
+        try:
+            self._exposure_max = self._alpaca.ExposureMax
+        except NotImplementedException:
+            self._exposure_max = None
+
+        self._pixel_width = self._alpaca.PixelSizeX
+        self._pixel_height = self._alpaca.PixelSizeY
+        self["ccd_width"] = self._alpaca.CameraXSize
+        self["ccd_height"] = self._alpaca.CameraYSize
+
+        try:
+            gain = self._alpaca.ElectronsPerADU
+        except NotImplementedException:
+            gain = None
+
+        # build square binning modes supported by the device
+        max_binning = min(
+            self._alpaca.MaxBinX, self._alpaca.MaxBinY, self["max_binning"]
+        )
+        for b in range(1, max_binning + 1):
+            binning = f"{b}x{b}"
+            self._binnings[binning] = b
+            self._binning_factors[binning] = b
+
+            readout_mode = ReadoutMode()
+            readout_mode.mode = b
+            readout_mode.gain = gain
+            readout_mode.width = self["ccd_width"] // b
+            readout_mode.height = self["ccd_height"] // b
+            readout_mode.pixel_width = self._pixel_width * b
+            readout_mode.pixel_height = self._pixel_height * b
+            self._readout_modes[b] = readout_mode
+
+        self._supports = {
+            CameraFeature.TEMPERATURE_CONTROL: self._alpaca.CanSetCCDTemperature,
+            CameraFeature.PROGRAMMABLE_GAIN: False,
+            CameraFeature.PROGRAMMABLE_OVERSCAN: False,
+            CameraFeature.PROGRAMMABLE_FAN: False,
+            CameraFeature.PROGRAMMABLE_LEDS: False,
+            CameraFeature.PROGRAMMABLE_BIAS_LEVEL: False,
+        }
+
+        description = self._alpaca.Description
+        self["camera_model"] = f"Alpaca: {description}"
+        self["ccd_model"] = f"Alpaca: {description}"
+
+    def __stop__(self):
+        CameraBase.__stop__(self)
+        self.close()
+
+    def open(self):
+        """
+        Connects to the Alpaca server.
+        """
+        address = f"{self['host']}:{self['port']}"
+        self.log.info(
+            f"Connecting to Alpaca camera {self['device_number']} at {address}"
+        )
+        self._alpaca = Camera(address, self["device_number"], protocol=self["protocol"])
+        self._alpaca.Connected = True
+
+    def close(self):
+        try:
+            self._alpaca.Connected = False
+        except Exception as e:
+            self.log.warning(f"Error disconnecting from Alpaca camera: {e}")
+
+    def _expose(self, request):
+        if request["shutter"] == Shutter.OPEN:
+            light = True
+        elif request["shutter"] == Shutter.CLOSE:
+            light = False
+        else:
+            raise ChimeraException("Alpaca cameras do not support Shutter.LEAVE_AS_IS.")
+
+        if self._exposure_max is not None and request["exptime"] > self._exposure_max:
+            raise InvalidExposureTime(
+                f"Exposure time greater than the maximum: {self._exposure_max:3.2f}"
+            )
+
+        if request["exptime"] < self._exposure_min:
+            self.log.warning(
+                f"Exposure time less than the minimum {self._exposure_min}, "
+                "changing to the minimum."
+            )
+            request["exptime"] = self._exposure_min
+
+        mode, binning, top, left, width, height = self._get_readout_mode_info(
+            request["binning"], request["window"]
+        )
+
+        binning_factor = self._binning_factors[binning]
+        self._alpaca.BinX = binning_factor
+        self._alpaca.BinY = binning_factor
+
+        # subframe (in binned pixels)
+        self._alpaca.StartX = left
+        self._alpaca.StartY = top
+        self._alpaca.NumX = width
+        self._alpaca.NumY = height
+
+        self.expose_begin(request)
+
+        self._last_frame_start = dt.datetime.now(dt.UTC)
+        self._alpaca.StartExposure(request["exptime"], light)
+
+        status = CameraStatus.OK
+
+        while not self._alpaca.ImageReady:
+            if self._alpaca.CameraState == CameraStates.cameraError:
+                self.expose_complete(request, CameraStatus.ERROR)
+                raise ChimeraException("Camera error during exposure.")
+
+            # [ABORT POINT]
+            if self.abort.is_set():
+                status = CameraStatus.ABORTED
+                self._stop_exposure()
+                break
+
+            time.sleep(self["poll_interval"])
+
+        self.expose_complete(request, status)
+
+    def _stop_exposure(self):
+        try:
+            if self._alpaca.CanStopExposure:
+                self._alpaca.StopExposure()
+            elif self._alpaca.CanAbortExposure:
+                self._alpaca.AbortExposure()
+        except Exception as e:
+            self.log.warning(f"Error stopping exposure: {e}")
+
+    def _readout(self, request):
+        self.readout_begin(request)
+
+        # [ABORT POINT]
+        if self.abort.is_set():
+            self.readout_complete(None, CameraStatus.ABORTED)
+            return None
+
+        while not self._alpaca.ImageReady:
+            time.sleep(self["poll_interval"])
+
+        # Alpaca image arrays are column-major [x][y]; transpose to [y][x]
+        pix = np.array(self._alpaca.ImageArray).transpose()
+
+        mode, binning, top, left, width, height = self._get_readout_mode_info(
+            request["binning"], request["window"]
+        )
+
+        if mode.gain is not None:
+            request.headers.append(
+                ("GAIN", str(mode.gain), "Electronic gain in photoelectrons per ADU")
+            )
+
+        image = self._save_image(
+            request,
+            pix,
+            {
+                "frame_start_time": self._get_frame_start_time(),
+                "frame_temperature": self._get_frame_temperature(),
+                "binning_factor": self._binning_factors[binning],
+            },
+        )
+
+        self.readout_complete(image.url(), CameraStatus.OK)
+        return image
+
+    def _get_frame_start_time(self):
+        try:
+            return dt.datetime.fromisoformat(self._alpaca.LastExposureStartTime)
+        except (NotImplementedException, TypeError, ValueError):
+            return self._last_frame_start
+
+    def _get_frame_temperature(self):
+        try:
+            return self._alpaca.CCDTemperature
+        except NotImplementedException:
+            return None
+
+    @lock
+    def start_fan(self, rate=None):
+        return False
+
+    @lock
+    def stop_fan(self):
+        return False
+
+    def is_fanning(self):
+        return False
+
+    def get_binnings(self):
+        return self._binnings
+
+    def get_adcs(self):
+        return self._adcs
+
+    def get_physical_size(self):
+        return self["ccd_width"], self["ccd_height"]
+
+    def get_pixel_size(self):
+        return self._pixel_width, self._pixel_height
+
+    def get_overscan_size(self):
+        return 0, 0
+
+    def get_readout_modes(self):
+        return self._readout_modes
+
+    def supports(self, feature=None):
+        return self._supports.get(feature, False)
+
+    @lock
+    def start_cooling(self, temp_c):
+        if not self.supports(CameraFeature.TEMPERATURE_CONTROL):
+            return False
+        self._alpaca.CoolerOn = True
+        self._alpaca.SetCCDTemperature = temp_c
+        return True
+
+    @lock
+    def stop_cooling(self):
+        if not self.supports(CameraFeature.TEMPERATURE_CONTROL):
+            return False
+        self._alpaca.CoolerOn = False
+        return True
+
+    def is_cooling(self):
+        try:
+            return self._alpaca.CoolerOn
+        except NotImplementedException:
+            return False
+
+    @lock
+    def get_temperature(self):
+        try:
+            return self._alpaca.CCDTemperature
+        except NotImplementedException as e:
+            raise ChimeraException("Camera does not report temperature.") from e
+
+    @lock
+    def get_set_point(self):
+        if not self.supports(CameraFeature.TEMPERATURE_CONTROL):
+            raise ChimeraException("Camera does not support temperature control.")
+        return self._alpaca.SetCCDTemperature
+
+
+class InvalidExposureTime(ChimeraException):
+    pass
