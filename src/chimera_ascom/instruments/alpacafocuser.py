@@ -24,8 +24,8 @@ class AlpacaFocuser(FocuserBase):
     """
 
     __config__ = {
-        "host": "localhost",  # Alpaca server hostname or IP address
-        "port": 11111,  # Alpaca server port
+        # one key: chimera pops instrument-level host:/port: as a remote-manager address
+        "address": "localhost:11111",
         "device_number": 0,  # Alpaca device number on the server
         "protocol": "http",  # http or https
         "poll_interval": 0.1,  # s, device status polling interval
@@ -67,12 +67,11 @@ class AlpacaFocuser(FocuserBase):
         """
         Connects to the Alpaca server.
         """
-        address = f"{self['host']}:{self['port']}"
         self.log.info(
-            f"Connecting to Alpaca focuser {self['device_number']} at {address}"
+            f"Connecting to Alpaca focuser {self['device_number']} at {self['address']}"
         )
         self._alpaca = Focuser(
-            address, self["device_number"], protocol=self["protocol"]
+            self["address"], self["device_number"], protocol=self["protocol"]
         )
         self._alpaca.Connected = True
 

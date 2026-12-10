@@ -39,8 +39,7 @@ def alpaca_server():
 
 
 def configure(instrument, server):
-    instrument["host"] = "127.0.0.1"
-    instrument["port"] = server.server_address[1]
+    instrument["address"] = f"127.0.0.1:{server.server_address[1]}"
     instrument["device_number"] = 0
     for name in EVENTS:
         if hasattr(instrument, name):

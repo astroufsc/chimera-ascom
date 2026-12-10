@@ -34,13 +34,17 @@ pip install -U git+https://github.com/astroufsc/chimera-ascom.git
 
 All instruments share the same connection options:
 
-| Option          | Default     | Description                             |
-| --------------- | ----------- | --------------------------------------- |
-| `host`          | `localhost` | Alpaca server hostname or IP address    |
-| `port`          | `11111`     | Alpaca server port                      |
-| `device_number` | `0`         | Alpaca device number on the server      |
-| `protocol`      | `http`      | `http` or `https`                       |
-| `poll_interval` | `0.1`       | Device status polling interval (s)      |
+| Option          | Default           | Description                        |
+| --------------- | ----------------- | ---------------------------------- |
+| `address`       | `localhost:11111` | Alpaca server `host:port`          |
+| `device_number` | `0`               | Alpaca device number on the server |
+| `protocol`      | `http`            | `http` or `https`                  |
+| `poll_interval` | `0.1`             | Device status polling interval (s) |
+
+(`address` is a single key on purpose: chimera's system config reserves
+`host:` and `port:` in instrument blocks for the location of a remote
+chimera instance and pops them before the driver sees its config, so
+separate keys would silently fall back to the defaults.)
 
 Instrument-specific options:
 
@@ -65,26 +69,22 @@ running on `localhost:32323`:
 telescope:
   - name: alpaca_sim
     type: AlpacaTelescope
-    host: localhost
-    port: 32323
+    address: localhost:32323
 
 camera:
   - name: alpaca_sim
     type: AlpacaCamera
-    host: localhost
-    port: 32323
+    address: localhost:32323
 
 focuser:
   - name: alpaca_sim
     type: AlpacaFocuser
-    host: localhost
-    port: 32323
+    address: localhost:32323
 
 filterwheel:
   - name: alpaca_sim
     type: AlpacaFilterWheel
-    host: localhost
-    port: 32323
+    address: localhost:32323
     filters: R G B LUNAR CLEAR
 ```
 
