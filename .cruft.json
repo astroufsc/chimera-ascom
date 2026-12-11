@@ -1,6 +1,6 @@
 {
   "template": "https://github.com/astroufsc/chimera-template",
-  "commit": "0177dff80a2c4e7fcdb67a2f775a1379ba62fb81",
+  "commit": "00d87cec5177cec745c9c97edc9c4df0f0fd619e",
   "checkout": null,
   "context": {
     "cookiecutter": {
@@ -23,7 +23,7 @@
       "__controller_module_name": "ascomcontroller",
       "year": "2026",
       "_template": "https://github.com/astroufsc/chimera-template",
-      "_commit": "0177dff80a2c4e7fcdb67a2f775a1379ba62fb81"
+      "_commit": "00d87cec5177cec745c9c97edc9c4df0f0fd619e"
     }
   },
   "directory": null
