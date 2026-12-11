@@ -5,6 +5,7 @@ import datetime as dt
 import time
 
 import numpy as np
+import requests
 from alpaca.camera import Camera, CameraStates
 from alpaca.exceptions import NotImplementedException
 from chimera.core.exceptions import ChimeraException
@@ -16,6 +17,21 @@ from chimera.interfaces.camera import (
     ReadoutMode,
     Shutter,
 )
+
+# ImageBytes element type codes (Alpaca API reference) as little-endian dtypes
+IMAGEBYTES_DTYPES = {
+    1: "<i2",
+    2: "<i4",
+    3: "<f8",
+    4: "<f4",
+    5: "<u8",
+    6: "u1",
+    7: "<i8",
+    8: "<u2",
+    9: "<u4",
+}
+# JSON ImageArray "Type": Int16, Int32, Double
+JSON_DTYPES = {1: np.int16, 2: np.int32, 3: np.float64}
 
 
 class AlpacaCamera(CameraBase):
@@ -31,6 +47,8 @@ class AlpacaCamera(CameraBase):
         "protocol": "http",  # http or https
         "max_binning": 4,  # build square binning modes up to this factor
         "poll_interval": 0.1,  # s, device status polling interval
+        # s, wait for the image past the exposure end; also the download's timeout
+        "readout_timeout": 60,
     }
 
     def __init__(self):
@@ -38,6 +56,7 @@ class AlpacaCamera(CameraBase):
 
         self._alpaca = None
         self._last_frame_start = None
+        self._gain = None
 
         self._adcs = {"unknown": 0}
         self._binnings = {}
@@ -63,9 +82,9 @@ class AlpacaCamera(CameraBase):
         self["ccd_height"] = self._alpaca.CameraYSize
 
         try:
-            gain = self._alpaca.ElectronsPerADU
+            self._gain = self._alpaca.ElectronsPerADU
         except NotImplementedException:
-            gain = None
+            self._gain = None
 
         # build square binning modes supported by the device
         max_binning = min(
@@ -78,7 +97,9 @@ class AlpacaCamera(CameraBase):
 
             readout_mode = ReadoutMode()
             readout_mode.mode = b
-            readout_mode.gain = gain
+            # ReadoutMode.__str__ formats gain as a float: keep its 0.0 if unknown
+            if self._gain is not None:
+                readout_mode.gain = self._gain
             readout_mode.width = self["ccd_width"] // b
             readout_mode.height = self["ccd_height"] // b
             readout_mode.pixel_width = self._pixel_width * b
@@ -158,6 +179,7 @@ class AlpacaCamera(CameraBase):
 
         self._last_frame_start = dt.datetime.now(dt.UTC)
         self._alpaca.StartExposure(request["exptime"], light)
+        deadline = time.monotonic() + request["exptime"] + self["readout_timeout"]
 
         status = CameraStatus.OK
 
@@ -171,6 +193,14 @@ class AlpacaCamera(CameraBase):
                 status = CameraStatus.ABORTED
                 self._stop_exposure()
                 break
+
+            if time.monotonic() > deadline:
+                self._stop_exposure()
+                self.expose_complete(request, CameraStatus.ERROR)
+                raise ChimeraException(
+                    f"Camera image not ready {self['readout_timeout']} s after "
+                    f"the end of a {request['exptime']} s exposure."
+                )
 
             time.sleep(self["poll_interval"])
 
@@ -193,19 +223,28 @@ class AlpacaCamera(CameraBase):
             self.readout_complete(None, CameraStatus.ABORTED)
             return None
 
-        while not self._alpaca.ImageReady:
-            time.sleep(self["poll_interval"])
+        try:
+            deadline = time.monotonic() + self["readout_timeout"]
+            while not self._alpaca.ImageReady:
+                if time.monotonic() > deadline:
+                    raise ChimeraException(
+                        f"Camera image not ready after {self['readout_timeout']} s."
+                    )
+                time.sleep(self["poll_interval"])
 
-        # Alpaca image arrays are column-major [x][y]; transpose to [y][x]
-        pix = np.array(self._alpaca.ImageArray).transpose()
+            # Alpaca image arrays are column-major [x][y]; transpose to [y][x]
+            pix = np.ascontiguousarray(self._download_image().transpose())
+        except Exception:
+            self.readout_complete(None, CameraStatus.ERROR)
+            raise
 
         mode, binning, top, left, width, height = self._get_readout_mode_info(
             request["binning"], request["window"]
         )
 
-        if mode.gain is not None:
+        if self._gain is not None:
             request.headers.append(
-                ("GAIN", str(mode.gain), "Electronic gain in photoelectrons per ADU")
+                ("GAIN", float(self._gain), "Electronic gain in photoelectrons per ADU")
             )
 
         image = self._save_image(
@@ -220,6 +259,66 @@ class AlpacaCamera(CameraBase):
 
         self.readout_complete(image.url(), CameraStatus.OK)
         return image
+
+    def _download_image(self):
+        """
+        Fetches ImageArray in the dtype the server sends, as ImageBytes when it
+        offers them.
+
+        Not through alpyca: its download has no timeout, holds a lock that
+        stalls every Alpaca device in the process, and builds nested lists.
+        """
+        url = (
+            f"{self['protocol']}://{self['address']}/api/v1/camera/"
+            f"{self['device_number']}/imagearray"
+        )
+        try:
+            response = requests.get(
+                url,
+                headers={"Accept": "application/imagebytes"},
+                timeout=self["readout_timeout"],
+            )
+        except requests.RequestException as e:
+            raise ChimeraException(f"Image download from {url} failed: {e}") from e
+
+        if not response.ok:
+            raise ChimeraException(
+                f"Image download from {url} failed: HTTP {response.status_code} "
+                f"{response.text[:200]}"
+            )
+
+        content_type = response.headers.get("Content-Type", "")
+        if content_type.startswith("application/imagebytes"):
+            return self._decode_image_bytes(response.content)
+
+        reply = response.json()
+        if reply.get("ErrorNumber"):
+            raise ChimeraException(
+                f"Alpaca error {reply['ErrorNumber']:#x}: {reply.get('ErrorMessage')}"
+            )
+        return np.asarray(
+            reply["Value"], dtype=JSON_DTYPES.get(reply.get("Type"), np.int32)
+        )
+
+    @staticmethod
+    def _decode_image_bytes(content):
+        # header: 11 little-endian int32 (Alpaca ImageBytes metadata version 1)
+        header = [int(v) for v in np.frombuffer(content, dtype="<i4", count=11)]
+        _, error, _, _, data_start, _, element_type, rank, *dims = header
+        if error:
+            message = content[data_start:].decode(errors="replace")
+            raise ChimeraException(f"Alpaca error {error:#x}: {message}")
+
+        if element_type not in IMAGEBYTES_DTYPES:
+            raise ChimeraException(f"Unknown ImageBytes element type {element_type}.")
+
+        shape = tuple(dims[:rank])
+        return np.frombuffer(
+            content,
+            dtype=IMAGEBYTES_DTYPES[element_type],
+            count=int(np.prod(shape)),
+            offset=data_start,
+        ).reshape(shape)
 
     def _get_frame_start_time(self):
         try:

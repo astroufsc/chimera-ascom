@@ -4,15 +4,24 @@
 """Minimal mock ASCOM Alpaca server used by the driver tests."""
 
 import json
+import struct
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
+import numpy as np
+
+# Alpaca error numbers
+NOT_IMPLEMENTED = 0x400
+INVALID_VALUE = 0x401
+
 
 class State:
     def __init__(self):
         self.lock = threading.Lock()
+        # every request as (method, devtype, member), in arrival order
+        self.calls = []
         # camera
         self.cam = {
             "connected": False,
@@ -42,6 +51,9 @@ class State:
             "imageready": False,
             "lastexposurestarttime": "2026-07-12T05:00:00",
             "exposure_end": 0.0,
+            "readout_time": 0.0,  # s from exposure end to ImageReady
+            "imagebytes": False,  # answer Accept: application/imagebytes
+            "download_delay": 0.0,  # s before the imagearray reply
         }
         # filterwheel
         self.fw = {
@@ -63,6 +75,7 @@ class State:
             "temperature": 12.5,
             "move_end": 0.0,
             "target": 3500,
+            "move_time": 0.3,
         }
         # telescope
         self.tel = {
@@ -87,6 +100,7 @@ class State:
             "targetrightascension": 10.0,
             "targetdeclination": 20.0,
             "slew_end": 0.0,
+            "slew_time": 0.5,
         }
 
 
@@ -111,7 +125,30 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _not_implemented(self, prop):
-        self._reply(None, 0x400, f"{prop} is not implemented in this mock")
+        self._reply(None, NOT_IMPLEMENTED, f"{prop} is not implemented in this mock")
+
+    def _image(self, c):
+        # column-major [x][y] with pixel = x * 1000 + y
+        w, h = c["numx"], c["numy"]
+        value = [[x * 1000 + y for y in range(h)] for x in range(w)]
+        accept = self.headers.get("Accept", "")
+        if c["imagebytes"] and "application/imagebytes" in accept:
+            # metadata v1, no error, ImageElementType Int32 sent as UInt16
+            header = struct.pack("<11i", 1, 0, 0, 0, 44, 2, 8, 2, w, h, 0)
+            body = header + np.asarray(value, dtype="<u2").tobytes()
+            content_type = "application/imagebytes"
+        else:
+            body = json.dumps(
+                {
+                    "Type": 2,
+                    "Rank": 2,
+                    "Value": value,
+                    "ErrorNumber": 0,
+                    "ErrorMessage": "",
+                }
+            ).encode()
+            content_type = "application/json"
+        return body, content_type
 
     def _route(self):
         parsed = urlparse(self.path)
@@ -122,37 +159,34 @@ class Handler(BaseHTTPRequestHandler):
             return None, None
         return parts[2], parts[4]
 
-    def do_GET(self):
+    def do_GET(self):  # noqa: N802 (http.server dispatches on this name)
         devtype, member = self._route()
         if devtype is None:
             return
         now = time.time()
         with self.server.state.lock:
+            self.server.state.calls.append(("GET", devtype, member))
+            if devtype == "camera" and member == "imagearray":
+                c = self.server.state.cam
+                delay = c["download_delay"]
+                body, content_type = self._image(c)
+        if devtype == "camera" and member == "imagearray":
+            # outside the state lock: other devices keep answering meanwhile
+            time.sleep(delay)
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        with self.server.state.lock:
             if devtype == "camera":
                 c = self.server.state.cam
                 if member == "imageready":
-                    return self._reply(c["imageready"] and now >= c["exposure_end"])
+                    ready_at = c["exposure_end"] + c["readout_time"]
+                    return self._reply(c["imageready"] and now >= ready_at)
                 if member == "camerastate":
                     return self._reply(2 if now < c["exposure_end"] else 0)
-                if member == "imagearray":
-                    # column-major [x][y]
-                    w, h = c["numx"], c["numy"]
-                    value = [[x * 1000 + y for y in range(h)] for x in range(w)]
-                    body = json.dumps(
-                        {
-                            "Type": 2,
-                            "Rank": 2,
-                            "Value": value,
-                            "ErrorNumber": 0,
-                            "ErrorMessage": "",
-                        }
-                    ).encode()
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
-                    return
                 if member in c:
                     return self._reply(c[member])
                 return self._not_implemented(member)
@@ -189,7 +223,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._not_implemented(member)
         self._reply(None, 0x500, f"unknown device {devtype}")
 
-    def do_PUT(self):
+    def do_PUT(self):  # noqa: N802
         devtype, member = self._route()
         if devtype is None:
             return
@@ -200,6 +234,7 @@ class Handler(BaseHTTPRequestHandler):
         }
         now = time.time()
         with self.server.state.lock:
+            self.server.state.calls.append(("PUT", devtype, member))
             dev = {
                 "camera": self.server.state.cam,
                 "filterwheel": self.server.state.fw,
@@ -218,6 +253,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self._reply()
                 if member in ("stopexposure", "abortexposure"):
                     c["exposure_end"] = 0.0
+                    c["readout_time"] = 0.0
                     return self._reply()
                 if member in ("binx", "biny", "startx", "starty", "numx", "numy"):
                     c[member] = int(params[member])
@@ -229,13 +265,21 @@ class Handler(BaseHTTPRequestHandler):
                     c["setccdtemperature"] = float(params["setccdtemperature"])
                     return self._reply()
             if devtype == "filterwheel" and member == "position":
-                self.server.state.fw["target"] = int(params["position"])
-                self.server.state.fw["move_end"] = now + 0.3
+                f = self.server.state.fw
+                position = int(params["position"])
+                # a real wheel has len(names) slots
+                if not 0 <= position < len(f["names"]):
+                    return self._reply(
+                        None, INVALID_VALUE, f"no slot {position} on this wheel"
+                    )
+                f["target"] = position
+                f["move_end"] = now + 0.3
                 return self._reply()
             if devtype == "focuser":
                 if member == "move":
-                    self.server.state.foc["target"] = int(params["position"])
-                    self.server.state.foc["move_end"] = now + 0.3
+                    f = self.server.state.foc
+                    f["target"] = int(params["position"])
+                    f["move_end"] = now + f["move_time"]
                     return self._reply()
                 if member == "halt":
                     self.server.state.foc["move_end"] = 0.0
@@ -247,12 +291,12 @@ class Handler(BaseHTTPRequestHandler):
                     t["targetdeclination"] = float(params["declination"])
                     t["rightascension"] = t["targetrightascension"]
                     t["declination"] = t["targetdeclination"]
-                    t["slew_end"] = now + 0.5
+                    t["slew_end"] = now + t["slew_time"]
                     return self._reply()
                 if member == "slewtoaltazasync":
                     t["azimuth"] = float(params["azimuth"])
                     t["altitude"] = float(params["altitude"])
-                    t["slew_end"] = now + 0.5
+                    t["slew_end"] = now + t["slew_time"]
                     return self._reply()
                 if member == "abortslew":
                     t["slew_end"] = 0.0
@@ -277,7 +321,16 @@ class Handler(BaseHTTPRequestHandler):
 def serve(port=0):
     """Starts a mock Alpaca server on the given port (0 = ephemeral)."""
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    server.daemon_threads = True
     server.state = State()
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+    )
     thread.start()
     return server
+
+
+def calls(server, method, devtype, member):
+    """How many times the mock answered method devtype/member."""
+    with server.state.lock:
+        return server.state.calls.count((method, devtype, member))

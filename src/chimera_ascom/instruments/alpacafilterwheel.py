@@ -5,9 +5,7 @@ import time
 
 from alpaca.filterwheel import FilterWheel
 from chimera.core.exceptions import ChimeraException
-from chimera.core.lock import lock
 from chimera.instruments.filterwheel import FilterWheelBase
-from chimera.interfaces.filterwheel import InvalidFilterPositionException
 
 
 class AlpacaFilterWheel(FilterWheelBase):
@@ -31,7 +29,25 @@ class AlpacaFilterWheel(FilterWheelBase):
         self._alpaca = None
 
     def __start__(self):
+        filters = self["filters"]
+        # a string here would be split into single characters, one per slot
+        if filters is not None and not isinstance(filters, list | tuple):
+            raise ChimeraException(
+                f"'filters' must be a list in slot order, e.g. [R, G, B]; "
+                f"got {filters!r}."
+            )
+
+        FilterWheelBase.__start__(self)  # validates focus_offsets
+
         self.open()
+
+        slots = len(self._alpaca.Names)
+        if len(self.get_filters()) > slots:
+            self.close()
+            raise ChimeraException(
+                f"'filters' lists {len(self.get_filters())} filters but the wheel "
+                f"has {slots} slots."
+            )
 
     def __stop__(self):
         self.close()
@@ -60,23 +76,17 @@ class AlpacaFilterWheel(FilterWheelBase):
             self.log.warning(f"Error disconnecting from Alpaca filter wheel: {e}")
 
     def get_filter(self):
-        return self._get_filter_name(self._get_wheel_position())
+        position = self._get_wheel_position()
+        # a slot left out of `filters` has no name
+        if position >= len(self.get_filters()):
+            return None
+        return self._get_filter_name(position)
 
-    @lock
-    def set_filter(self, filter):
-        filter_name = str(filter)
-
-        if filter_name not in self.get_filters():
-            raise InvalidFilterPositionException(f"Invalid filter {filter}.")
-
-        old_filter = self.get_filter()
+    def _set_filter(self, filter_name):
         position = self._get_filter_position(filter_name)
 
         self._alpaca.Position = position
         self._wait_wheel(position)
-
-        self.filter_change(filter_name, old_filter)
-        return True
 
     def _get_wheel_position(self):
         # Alpaca filter wheels report position -1 while moving

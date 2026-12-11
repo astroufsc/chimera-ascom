@@ -12,6 +12,7 @@ dependencies = [
     "chimera",
     "alpyca>=3.0",
     "numpy>=2.1",
+    "requests>=2.32",
 ]
 
 [project.urls]

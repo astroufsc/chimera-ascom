@@ -36,10 +36,27 @@ class AlpacaTelescope(TelescopeBase, TelescopePier):
 
         self._alpaca = None
         self._abort = threading.Event()
+        self._equatorial_system = EquatorialCoordinateType.equJ2000
 
     def __start__(self):
         self.open()
         self["model"] = f"Alpaca: {self._alpaca.Description}"
+
+        # read once: every position read would otherwise cost another request
+        try:
+            self._equatorial_system = self._alpaca.EquatorialSystem
+        except NotImplementedException:
+            self._equatorial_system = EquatorialCoordinateType.equJ2000
+
+        # only topocentric is converted; J2050, B1950 and "other" pass as J2000
+        if self._equatorial_system not in (
+            EquatorialCoordinateType.equTopocentric,
+            EquatorialCoordinateType.equJ2000,
+        ):
+            self.log.warning(
+                f"Mount reports {self._equatorial_system.name} coordinates; "
+                "they are treated as J2000."
+            )
 
     def __stop__(self):
         self.close()
@@ -69,12 +86,7 @@ class AlpacaTelescope(TelescopeBase, TelescopePier):
         :param ra: J2000 right ascension (hours).
         :param dec: J2000 declination (degrees).
         """
-        try:
-            equatorial_system = self._alpaca.EquatorialSystem
-        except NotImplementedException:
-            equatorial_system = EquatorialCoordinateType.equJ2000
-
-        if equatorial_system == EquatorialCoordinateType.equTopocentric:
+        if self._equatorial_system == EquatorialCoordinateType.equTopocentric:
             position = Position.from_ra_dec(ra, dec, epoch=Epoch.J2000).to_epoch(
                 Epoch.NOW
             )
@@ -89,12 +101,7 @@ class AlpacaTelescope(TelescopeBase, TelescopePier):
         :param ra: right ascension (hours) in the mount coordinate system.
         :param dec: declination (degrees) in the mount coordinate system.
         """
-        try:
-            equatorial_system = self._alpaca.EquatorialSystem
-        except NotImplementedException:
-            equatorial_system = EquatorialCoordinateType.equJ2000
-
-        if equatorial_system == EquatorialCoordinateType.equTopocentric:
+        if self._equatorial_system == EquatorialCoordinateType.equTopocentric:
             position = Position.from_ra_dec(ra, dec, epoch=Epoch.NOW).to_epoch(
                 Epoch.J2000
             )
@@ -103,17 +110,33 @@ class AlpacaTelescope(TelescopeBase, TelescopePier):
         return ra, dec
 
     def _wait_slew(self):
-        status = TelescopeStatus.OK
+        deadline = time.monotonic() + self["max_slew_time"]
 
-        while self._alpaca.Slewing:
-            # [ABORT POINT]
-            if self._abort.is_set():
-                status = TelescopeStatus.ABORTED
-                break
+        while self._alpaca.Slewing and not self._abort.is_set():
+            if time.monotonic() > deadline:
+                try:
+                    self._alpaca.AbortSlew()
+                except Exception as e:
+                    self.log.warning(f"Error aborting the timed-out slew: {e}")
+                return TelescopeStatus.ERROR
 
-            time.sleep(self["poll_interval"])
+            self._abort.wait(self["poll_interval"])
 
-        return status
+        # [ABORT POINT] AbortSlew can stop the mount before the loop sees the flag
+        if self._abort.is_set():
+            return TelescopeStatus.ABORTED
+
+        return TelescopeStatus.OK
+
+    def _finish_slew(self):
+        status = self._wait_slew()
+
+        self.slew_complete(self.get_ra(), self.get_dec(), status)
+
+        if status == TelescopeStatus.ERROR:
+            raise ChimeraException(
+                f"Slew did not finish in {self['max_slew_time']} s and was aborted."
+            )
 
     @lock
     def slew_to_ra_dec(self, ra: float, dec: float, epoch: float = 2000) -> None:
@@ -143,9 +166,7 @@ class AlpacaTelescope(TelescopeBase, TelescopePier):
         self.log.info(f"Slewing telescope to ra {ra:.4f} h, dec {dec:.4f} deg")
         self._alpaca.SlewToCoordinatesAsync(device_ra, device_dec)
 
-        status = self._wait_slew()
-
-        self.slew_complete(self.get_ra(), self.get_dec(), status)
+        self._finish_slew()
 
     @lock
     def slew_to_alt_az(self, alt: float, az: float) -> None:
@@ -173,9 +194,7 @@ class AlpacaTelescope(TelescopeBase, TelescopePier):
         self.log.info(f"Slewing telescope to alt {alt:.4f} deg, az {az:.4f} deg")
         self._alpaca.SlewToAltAzAsync(az, alt)
 
-        status = self._wait_slew()
-
-        self.slew_complete(self.get_ra(), self.get_dec(), status)
+        self._finish_slew()
 
     def abort_slew(self):
         if not self.is_slewing():
@@ -184,7 +203,12 @@ class AlpacaTelescope(TelescopeBase, TelescopePier):
         self._abort.set()
         self._alpaca.AbortSlew()
 
+        deadline = time.monotonic() + self["max_slew_time"]
         while self.is_slewing():
+            if time.monotonic() > deadline:
+                raise ChimeraException(
+                    f"Telescope still slewing {self['max_slew_time']} s after AbortSlew."
+                )
             time.sleep(self["poll_interval"])
 
     def is_slewing(self):
@@ -360,6 +384,10 @@ class AlpacaTelescope(TelescopeBase, TelescopePier):
             raise ChimeraException(f"Invalid pier side {side}.")
 
     def get_metadata(self, request):
+        md = self.get_metadata_override(request)
+        if md is not None:
+            return md
+
         md = super().get_metadata(request)
         md.append(("PIERSIDE", str(self.get_pier_side().value), "Side-of-pier"))
         return md

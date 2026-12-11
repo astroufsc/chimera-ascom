@@ -58,7 +58,7 @@ def focuser(alpaca_server):
 @pytest.fixture
 def filterwheel(alpaca_server):
     filterwheel = configure(AlpacaFilterWheel(), alpaca_server)
-    filterwheel["filters"] = "R G B"
+    filterwheel["filters"] = ["R", "G", "B"]
     filterwheel.__start__()
     yield filterwheel
     filterwheel.__stop__()
@@ -110,11 +110,13 @@ class TestFilterWheel:
         assert filterwheel["filter_wheel_model"] == "Alpaca: Mock Alpaca FilterWheel"
         assert filterwheel.get_filter() == "R"
 
-    def test_set_filter(self, filterwheel):
+    def test_set_filter(self, filterwheel, alpaca_server):
         filterwheel.set_filter("B")
         assert filterwheel.get_filter() == "B"
+        assert alpaca_server.state.fw["position"] == 2
         filterwheel.set_filter("G")
         assert filterwheel.get_filter() == "G"
+        assert alpaca_server.state.fw["position"] == 1
 
     def test_invalid_filter(self, filterwheel):
         with pytest.raises(Exception, match="Invalid filter"):

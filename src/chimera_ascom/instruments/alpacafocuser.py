@@ -133,7 +133,8 @@ class AlpacaFocuser(FocuserBase):
         try:
             return self._alpaca.Temperature
         except NotImplementedException as e:
-            raise ChimeraException("Focuser does not report temperature.") from e
+            # FocuserBase.get_metadata skips FOCUSTEM only on NotImplementedError
+            raise NotImplementedError("Focuser does not report temperature.") from e
 
     def _set_position(self, n):
         self.log.info(f"Changing focuser position to {n}")

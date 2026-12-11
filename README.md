@@ -22,7 +22,9 @@ written for Python 2 and the old chimera API. If you need to control a
 COM-only ASCOM driver, run [ASCOM Remote](https://github.com/ASCOMInitiative/ASCOMRemote)
 on the Windows machine hosting the driver and point this plugin at it. The old
 COM drivers are still available in the git history (tag/commit `c0192c5` and
-earlier).
+earlier). Not ported: the COM telescope's cover and fan control (Alpaca puts
+covers in a separate CoverCalibrator device, which this plugin does not drive)
+and the camera's `ignore_abort`.
 
 ## Installation
 
@@ -50,14 +52,26 @@ Instrument-specific options:
 
 * `AlpacaCamera`: `max_binning` (default `4`) — largest square binning mode to
   expose to chimera (further limited by the device's `MaxBinX`/`MaxBinY`).
-* `AlpacaFilterWheel`: `change_timeout` (default `60` s) — maximum time to wait
-  for a filter change. `filters` — space-separated filter names in wheel
-  position order (the names reported by the device are logged on startup to
-  help filling this in).
+  `readout_timeout` (default `60` s) — how long past the end of the exposure
+  to wait for `ImageReady` before stopping the exposure and failing, and the
+  network timeout of the image download. Frames are written in the pixel type
+  the server sends (16-bit for ImageBytes `UInt16`, 32-bit for JSON `Int32`).
+* `AlpacaFilterWheel`: `filters` — a YAML list of filter names in wheel slot
+  order, slot 0 first (the names reported by the device are logged on start-up
+  to help filling this in). A string, a mapping or more names than the wheel
+  has slots fails start-up. `focuser` and `focus_offsets` (e.g.
+  `{B: 100, U: -40}`, in focuser units) move the focuser on each filter change.
+  `change_timeout` (default `60` s) — maximum time to wait for a filter change.
 * `AlpacaFocuser`: `move_timeout` (default `60` s) — maximum time to wait for a
-  move. Only absolute focusers are supported.
-* `AlpacaTelescope`: `max_slew_time` (default `90` s) — also used as the
-  park timeout.
+  move before halting it. Only absolute focusers are supported.
+* `AlpacaTelescope`: `max_slew_time` (default `90` s) — a slew still running
+  after this is aborted and fails; also the park and `abort_slew` timeouts.
+  Mounts that report topocentric coordinates are converted to and from J2000;
+  any other `EquatorialSystem` is taken as J2000.
+
+alpyca sends one request at a time per process, with a 5 s timeout, so a slow
+server delays every Alpaca device in that chimera instance. The camera image
+download bypasses this.
 
 ### Configuration example
 
@@ -85,14 +99,16 @@ filterwheel:
   - name: alpaca_sim
     type: AlpacaFilterWheel
     address: localhost:32323
-    filters: R G B LUNAR CLEAR
+    filters: [R, G, B]
+    focuser: /AlpacaFocuser/alpaca_sim
+    focus_offsets: {B: 100}
 ```
 
 ## Tested Hardware
 
-* [Alpaca Omni Simulators](https://github.com/ASCOMInitiative/ASCOM.Alpaca.Simulators)
-
-The plugin has **not** been tested against real Alpaca hardware yet.
+None yet. The drivers have been tested only against the mock Alpaca server in
+`tests/chimera_ascom/mock_alpaca_server.py`, not against the Omni Simulators
+or real Alpaca hardware.
 
 ## Development
 
